@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#081c2d">
+  <title>Lector de barras UNPRG</title>
+  <script src="./index.min.js"></script>
+  <style>
+    :root{color-scheme:dark}*{box-sizing:border-box}body{background:#091b2a;color:#f4fbff;margin:0;font-family:system-ui,Arial,sans-serif}
+    main{max-width:720px;margin:auto;padding:16px 12px 40px}h1{font-size:19px;margin:4px 0 10px}p{color:#b3cad9;font-size:13px}
+    .viewport{position:relative;overflow:hidden;background:#09131b;border-radius:14px;border:2px solid #29445c;margin-top:15px}
+    video{width:100%;height:auto;display:block;max-height:68vh;object-fit:contain}
+    .guide{position:absolute;top:36%;left:6%;width:88%;height:28%;border:3px solid #f7bd41;border-radius:11px;box-shadow:0 0 0 300px #05131a72,0 0 13px #000a;pointer-events:none;transition:border-color .25s,box-shadow .25s}
+    .guide.found{border-color:#22db9d;box-shadow:0 0 0 300px #05131a72,0 0 26px #10cd87}
+    .line{position:absolute;top:50%;left:8%;right:8%;border-top:1px solid #e5eeff88;pointer-events:none}
+    .bar{border:1px solid #32526a;border-radius:10px;background:#133146;padding:11px;margin:12px 0;min-height:45px;font-weight:700}
+    .ok{background:#0c5948;border-color:#13b486}.error{background:#602c25;border-color:#df5c4c}
+    .buttons{display:flex;gap:8px;flex-wrap:wrap}.buttons button{flex:1;min-width:130px}
+    button{background:#1376a4;color:#fff;border:0;border-radius:10px;padding:12px;font-size:15px;font-weight:750;cursor:pointer}
+    button.secondary{background:#29485f}button.green{background:#0c906f}button:disabled{opacity:.5;cursor:wait}
+    #result{font-size:20px;word-break:break-all;letter-spacing:.5px;margin:12px 0 0}
+    .footer{margin-top:16px;color:#99b6c8;font-size:12px}
+  </style>
+</head>
+<body>
+<main>
+<h1>📊 Lector de código de barras · UNPRG</h1>
+<p>Centra <strong>únicamente el código de barras del número de serie</strong> dentro del rectángulo. No se leen QR. La cámara y la fotografía se procesan en este dispositivo.</p>
+<div class="viewport"><video id="preview" autoplay muted playsinline></video><div class="guide" id="guide"></div><div class="line"></div></div>
+<div id="state" class="bar">Presiona «Activar cámara». El marco verde indica que un código de barras ha sido reconocido, no garantiza nitidez de toda la foto.</div>
+<div class="buttons">
+ <button id="start" onclick="iniciar()">📷 Activar cámara</button>
+ <button id="snap" class="green" onclick="capturar()" disabled>📸 Capturar foto y leer</button>
+ <button id="torch" class="secondary" onclick="alternarLinterna()" disabled>🔦 Linterna</button>
+</div>
+<div id="result"></div>
+<div class="buttons" style="margin-top:12px">
+  <button class="green" id="send" onclick="enviar()" disabled>✅ Usar número leído</button>
+  <button class="secondary" id="copy" onclick="copiar()" disabled>Copiar número</button>
+  <button class="secondary" onclick="cerrar()">Cerrar cámara</button>
+</div>
+<div class="footer">Funciona en HTTPS y requiere permiso del navegador. Si no detecta el código, acércate, limpia el lente, evita reflejos o prueba con mejor iluminación. La captura NO se sube ni se conserva.</div>
+</main>
+<script>
+'use strict';
+const $=x=>document.getElementById(x);
+const allowed=['code_128','code_39','code_93','codabar','ean_13','ean_8','itf','upc_a','upc_e'];
+const nonce=new URLSearchParams(location.search).get('nonce')||'';
+let stream=null,detector=null,zxReader=null,running=false,checking=false,found=null,stable=0,lastValue='',torch=false;
+function notice(msg,cls=''){const el=$('state');el.textContent=msg;el.className='bar '+cls;}
+function safeCode(s){return String(s||'').trim().replace(/\s+/g,'').toUpperCase().slice(0,100);}
+async function prepare(){
+ if('BarcodeDetector' in window){
+  try{const fs=(await BarcodeDetector.getSupportedFormats()).filter(x=>allowed.includes(x));
+   if(fs.length)detector=new BarcodeDetector({formats:fs});}catch(e){}
+ }
+ if(window.ZXing){
+  try{const hints=new Map();
+   hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS,['CODE_128','CODE_39','CODE_93','CODABAR','EAN_13','EAN_8','ITF','UPC_A','UPC_E'].map(s=>ZXing.BarcodeFormat[s]).filter(x=>x!==undefined));
+   zxReader=new ZXing.MultiFormatReader();zxReader.setHints(hints);
+  }catch(e){}
+ }
+ if(!detector&&!zxReader)throw new Error('Sin motor de lectura: comprueba conexión o bloqueo de bibliotecas.');
+}
+async function iniciar(){
+ if(running)return;
+ $('start').disabled=true;found=null;stable=0;lastValue='';
+ try{
+  await prepare();
+  if(!navigator.mediaDevices?.getUserMedia)throw new Error('Cámara no disponible. Usa Chrome/Edge actualizado en HTTPS.');
+  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}}});
+  $('preview').srcObject=stream;await $('preview').play();running=true;
+  $('snap').disabled=false;
+  const track=stream.getVideoTracks()[0],caps=track.getCapabilities?.()||{};
+  $('torch').disabled=!caps.torch;
+  notice('Alinea el código de barras dentro del marco amarillo y mantén la cámara estable.');
+  setTimeout(ciclo,500);
+ }catch(e){notice('No se pudo abrir el lector: '+(e.message||e),'error');$('start').disabled=false;}
+}
+function fotoTemporal(cortar=true){
+ const video=$('preview');
+ const cw=video.videoWidth||1,ch=video.videoHeight||1;
+ const x=cortar?Math.floor(cw*.06):0,y=cortar?Math.floor(ch*.36):0;
+ const w=cortar?Math.floor(cw*.88):cw,h=cortar?Math.floor(ch*.28):ch;
+ const canvas=document.createElement('canvas');canvas.width=w;canvas.height=h;
+ canvas.getContext('2d',{willReadFrequently:true}).drawImage(video,x,y,w,h,0,0,w,h);
+ return canvas;
+}
+async function leer(canvas){
+ if(detector){try{const found=await detector.detect(canvas);const b=found.find(x=>allowed.includes(x.format)&&safeCode(x.rawValue));if(b)return{value:safeCode(b.rawValue),format:b.format};}catch(e){}
+ }
+ if(zxReader){try{
+  const lum=new ZXing.HTMLCanvasElementLuminanceSource(canvas);
+  const bitmap=new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(lum));
+  const r=zxReader.decode(bitmap),f=String(ZXing.BarcodeFormat[r.getBarcodeFormat()]||'').toLowerCase();
+  if(allowed.includes(f))return{value:safeCode(r.getText()),format:f};
+ }catch(e){}}
+ return null;
+}
+async function ciclo(){
+ if(!running||checking)return;checking=true;
+ const canvas=fotoTemporal(true);
+ try{
+  const res=await leer(canvas);
+  if(res){
+   stable=(res.value===lastValue)?stable+1:1;lastValue=res.value;
+   if(stable>=2){found=res;$('guide').classList.add('found');
+    notice('✅ Código reconocido. Puedes capturar la foto y confirmar el resultado.','ok');
+   }
+  }else{stable=0;$('guide').classList.remove('found');notice('Alinea el código. Si el marco sigue amarillo, mejora el enfoque o la iluminación.');}
+ }finally{canvas.width=canvas.height=0;checking=false;if(running)setTimeout(ciclo,750);}
+}
+async function capturar(){
+ if(!running)return;
+ $('snap').disabled=true;notice('Fotografía temporal tomada. Analizando barras…');
+ const roi=fotoTemporal(true);let res=null;
+ try{res=await leer(roi);
+  if(!res){const full=fotoTemporal(false);res=await leer(full);full.width=full.height=0;}
+  if(!res){notice('No se pudo leer la foto. Acércate, enfoca y vuelve a intentar.','error');return;}
+  found=res; $('result').textContent='Serie: '+res.value+' · '+res.format;
+  $('guide').classList.add('found');$('send').disabled=false;$('copy').disabled=false;
+  notice('Lectura finalizada. Confirma que la etiqueta sea de N.º DE SERIE y presiona «Usar número leído».','ok');
+ }finally{roi.width=roi.height=0;$('snap').disabled=false;}
+}
+function enviar(){
+ if(!found)return;
+ let delivered=false;
+ try{
+  if(window.opener&&!window.opener.closed){
+   window.opener.postMessage({kind:'UNPRG_BARCODE_1D',nonce,value:found.value,format:found.format},'*');
+   delivered=true;
+  }
+ }catch(e){}
+ notice(delivered?'Número enviado al formulario. Regresa a la pestaña de inventario.':'No se encontró la pestaña de origen. Usa «Copiar número».',delivered?'ok':'error');
+ if(delivered)setTimeout(()=>window.close(),600);
+}
+async function copiar(){
+ if(!found)return;
+ try{await navigator.clipboard.writeText(found.value);notice('Serie copiada. Vuelve al formulario y pégala manualmente.','ok');}
+ catch(e){notice('No se pudo copiar automáticamente. Selecciona el valor mostrado y cópialo.','error');}
+}
+async function alternarLinterna(){
+ const track=stream?.getVideoTracks()[0];if(!track)return;
+ try{torch=!torch;await track.applyConstraints({advanced:[{torch}]});$('torch').textContent=torch?'🔦 Apagar':'🔦 Linterna';}
+ catch(e){notice('Este teléfono no permite controlar el flash desde el navegador.','error');}
+}
+function cerrar(){running=false;stream?.getTracks().forEach(x=>x.stop());stream=null;window.close();}
+window.addEventListener('pagehide',()=>{running=false;stream?.getTracks().forEach(x=>x.stop());});
+</script>
+</body>
+</html>
